@@ -11,9 +11,9 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from data_generator import (
-    REQUIRED_COLUMNS,
     clean_sales_dataframe,
     generate_sales_data,
+    normalize_and_validate_sales_dataframe,
     validate_sales_dataframe,
 )
 from inventory import calculate_inventory_metrics
@@ -92,18 +92,31 @@ def main() -> None:
         uploaded_file = st.file_uploader(
             "Upload Custom Sales CSV (Optional)",
             type=["csv"],
-            help=f"Required columns: {', '.join(REQUIRED_COLUMNS)}",
+            help="Supports most retail CSVs (auto-maps Date, Store, Product/SKU, Sales/Units, Stock/Inventory, Price, Promo, Holiday, Weather).",
         )
 
         data_source_key = "synthetic_default"
         if uploaded_file is not None:
             try:
                 raw_upload = pd.read_csv(uploaded_file)
-                is_valid, errs = validate_sales_dataframe(raw_upload)
+                is_valid, normalized_df, errs, mapping_used = normalize_and_validate_sales_dataframe(raw_upload)
+
+                if not is_valid and len(raw_upload.columns) >= 2:
+                    st.warning("Could not auto-detect `date` or `units_sold`. Map them below:")
+                    cols_list = list(raw_upload.columns)
+                    date_col = st.selectbox("Date Column", cols_list, index=0)
+                    sales_col = st.selectbox("Units Sold / Sales Column", cols_list, index=min(1, len(cols_list) - 1))
+                    remapped = raw_upload.rename(columns={date_col: "date", sales_col: "units_sold"})
+                    is_valid, normalized_df, errs, mapping_used = normalize_and_validate_sales_dataframe(remapped)
+
                 if is_valid:
-                    sales_df = clean_sales_dataframe(raw_upload)
+                    sales_df = normalized_df
                     data_source_key = f"upload_{uploaded_file.name}_{len(sales_df)}"
                     st.success(f"Loaded {len(sales_df):,} rows from {uploaded_file.name}")
+                    if mapping_used:
+                        with st.expander("Auto-Mapped Columns", expanded=False):
+                            for src, dst in mapping_used.items():
+                                st.caption(f"`{src}` → `{dst}`")
                 else:
                     st.error("Invalid CSV schema:\n" + "\n".join(f"- {e}" for e in errs))
                     sales_df = load_default_data()

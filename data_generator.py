@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -18,6 +19,65 @@ REQUIRED_COLUMNS: list[str] = [
     "units_sold",
     "current_stock",
 ]
+
+COLUMN_ALIASES: dict[str, list[str]] = {
+    "date": [
+        "date", "ds", "timestamp", "order_date", "sales_date",
+        "transaction_date", "day", "datetime", "period",
+    ],
+    "store_id": [
+        "store_id", "store", "store_nbr", "store_code", "shop_id",
+        "shop", "branch", "branch_id", "location", "outlet", "outlet_id",
+    ],
+    "product_id": [
+        "product_id", "sku", "sku_id", "item_id", "item", "product",
+        "product_code", "product_name", "item_code", "upc", "article_id",
+    ],
+    "category": [
+        "category", "product_category", "dept", "dept_id", "department",
+        "sub_category", "subcategory", "group", "family", "segment",
+    ],
+    "units_sold": [
+        "units_sold", "sales", "units", "qty", "quantity", "demand",
+        "sold", "volume", "y", "weekly_sales", "daily_sales", "quantity_sold",
+    ],
+    "current_stock": [
+        "current_stock", "inventory_level", "inventory", "stock",
+        "stock_on_hand", "on_hand", "qty_on_hand", "available_stock",
+        "ending_inventory", "stock_level",
+    ],
+    "price": [
+        "price", "unit_price", "selling_price", "retail_price",
+        "item_price", "mrp", "sale_price", "avg_price",
+    ],
+    "promotion": [
+        "promotion", "promo", "is_promo", "on_promotion", "onpromotion",
+        "holiday_promotion", "promo_flag", "is_promotion",
+    ],
+    "is_holiday": [
+        "is_holiday", "holiday", "holiday_flag", "state_holiday",
+        "school_holiday", "holiday_promotion", "is_festival",
+    ],
+    "temperature": [
+        "temperature", "temp", "temp_c", "avg_temp", "temperature_c", "temp_f",
+    ],
+}
+
+WEATHER_TEMP_MAP: dict[str, float] = {
+    "sunny": 28.0,
+    "clear": 26.0,
+    "hot": 33.0,
+    "warm": 25.0,
+    "cloudy": 21.0,
+    "overcast": 19.0,
+    "rainy": 17.0,
+    "rain": 17.0,
+    "storm": 15.0,
+    "windy": 18.0,
+    "cold": 8.0,
+    "snowy": 1.0,
+    "snow": 1.0,
+}
 
 STORE_PROFILES: dict[str, dict[str, float]] = {
     "STORE_01": {"multiplier": 1.35, "temp_offset": 1.0},
@@ -57,47 +117,170 @@ HOLIDAY_MONTH_DAYS: set[tuple[int, int]] = {
 }
 
 
+def _canonical_col_name(col: str) -> str:
+    """Normalize column names to lowercase snake_case for alias matching."""
+    return re.sub(r"[^a-z0-9]+", "_", str(col).strip().lower()).strip("_")
+
+
+def _coerce_binary_flag(series: pd.Series) -> pd.Series:
+    """Convert numeric, boolean, or string flags ('Yes'/'No', 'a'/'b') into 0/1."""
+    if pd.api.types.is_bool_dtype(series):
+        return series.astype(int)
+    numeric = pd.to_numeric(series, errors="coerce")
+    if not numeric.isna().all():
+        return (numeric.fillna(0) > 0).astype(int)
+    lowered = series.astype(str).str.strip().str.lower()
+    false_vals = {"", "0", "false", "no", "n", "none", "nan", "null"}
+    return (~lowered.isin(false_vals)).astype(int)
+
+
+def normalize_and_validate_sales_dataframe(
+    df: pd.DataFrame,
+) -> tuple[bool, pd.DataFrame, list[str], dict[str, str]]:
+    """
+    Auto-map common retail CSV schemas to ShelfSense AI's canonical format,
+    fill missing optional columns with sensible defaults, and validate.
+
+    Returns: (is_valid, normalized_df, errors, mapping_used)
+    """
+    if df.empty:
+        return False, pd.DataFrame(), ["Dataset is empty."], {}
+
+    canon_to_orig: dict[str, str] = {}
+    for orig in df.columns:
+        c = _canonical_col_name(orig)
+        if c not in canon_to_orig:
+            canon_to_orig[c] = orig
+
+    out = pd.DataFrame(index=df.index)
+    mapping_used: dict[str, str] = {}
+
+    for target, aliases in COLUMN_ALIASES.items():
+        for alias in aliases:
+            if alias in canon_to_orig:
+                orig_col = canon_to_orig[alias]
+                out[target] = df[orig_col]
+                mapping_used[orig_col] = target
+                break
+
+    errors: list[str] = []
+    for mandatory in ("date", "units_sold"):
+        if mandatory not in out.columns:
+            errors.append(
+                f"Could not find a '{mandatory}' column. "
+                f"Detected columns: {', '.join(map(str, df.columns[:12]))}"
+            )
+
+    if errors:
+        return False, pd.DataFrame(), errors, mapping_used
+
+    parsed_dates = pd.to_datetime(out["date"], errors="coerce")
+    valid_date_mask = parsed_dates.notna()
+    if not valid_date_mask.any():
+        return False, pd.DataFrame(), ["Column 'date' contains no parseable dates."], mapping_used
+    out["date"] = parsed_dates
+
+    out["units_sold"] = pd.to_numeric(out["units_sold"], errors="coerce")
+    valid_sales_mask = out["units_sold"].notna() & (out["units_sold"] >= 0)
+    out = out[valid_date_mask & valid_sales_mask].copy()
+    if out.empty:
+        return False, pd.DataFrame(), ["No valid rows with non-negative 'units_sold' and valid dates."], mapping_used
+    out["units_sold"] = np.round(out["units_sold"]).astype(int)
+
+    # Fill missing optional identifiers
+    if "store_id" not in out.columns:
+        out["store_id"] = "STORE_01"
+    else:
+        out["store_id"] = out["store_id"].fillna("STORE_01").astype(str).str.strip()
+
+    if "product_id" not in out.columns:
+        out["product_id"] = "SKU_001"
+    else:
+        out["product_id"] = out["product_id"].fillna("SKU_001").astype(str).str.strip()
+
+    if "category" not in out.columns:
+        out["category"] = "General"
+    else:
+        out["category"] = out["category"].fillna("General").astype(str).str.strip()
+
+    if "price" not in out.columns:
+        out["price"] = 10.0
+    else:
+        out["price"] = pd.to_numeric(out["price"], errors="coerce").fillna(10.0).clip(lower=0.01)
+
+    # Infer promotion from Discount if promotion column wasn't present
+    if "promotion" not in out.columns:
+        if "discount" in canon_to_orig:
+            disc = pd.to_numeric(df.loc[out.index, canon_to_orig["discount"]], errors="coerce").fillna(0)
+            out["promotion"] = (disc > 0).astype(int)
+            mapping_used[canon_to_orig["discount"]] = "promotion (from discount > 0)"
+        else:
+            out["promotion"] = 0
+    else:
+        out["promotion"] = _coerce_binary_flag(out["promotion"])
+
+    # Infer is_holiday from calendar dates if not present
+    if "is_holiday" not in out.columns:
+        out["is_holiday"] = [
+            1 if (d.month, d.day) in HOLIDAY_MONTH_DAYS else 0 for d in out["date"]
+        ]
+    else:
+        out["is_holiday"] = _coerce_binary_flag(out["is_holiday"])
+
+    # Infer temperature from Weather Condition or seasonal curve if not present
+    if "temperature" not in out.columns:
+        weather_col = canon_to_orig.get("weather_condition") or canon_to_orig.get("weather")
+        if weather_col is not None:
+            w_series = df.loc[out.index, weather_col].astype(str).str.strip().str.lower()
+            out["temperature"] = w_series.map(WEATHER_TEMP_MAP).fillna(21.0).astype(float)
+            mapping_used[weather_col] = "temperature (from weather)"
+        else:
+            doy = out["date"].dt.dayofyear.to_numpy()
+            out["temperature"] = np.round(21.0 + 10.0 * np.sin(2 * np.pi * (doy - 105) / 365.25), 1)
+    else:
+        out["temperature"] = pd.to_numeric(out["temperature"], errors="coerce").fillna(21.0).astype(float)
+
+    # Estimate current_stock if missing
+    if "current_stock" not in out.columns:
+        avg_by_pair = out.groupby(["store_id", "product_id"])["units_sold"].transform("mean")
+        out["current_stock"] = np.maximum(1, np.round(avg_by_pair * 10.0)).astype(int)
+    else:
+        out["current_stock"] = pd.to_numeric(out["current_stock"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+
+    # Aggregate duplicate (date, store_id, product_id) rows (e.g. transaction-level logs)
+    if out.duplicated(subset=["date", "store_id", "product_id"]).any():
+        out = (
+            out.groupby(["date", "store_id", "product_id"], as_index=False)
+            .agg(
+                {
+                    "category": "first",
+                    "price": "mean",
+                    "promotion": "max",
+                    "is_holiday": "max",
+                    "temperature": "mean",
+                    "units_sold": "sum",
+                    "current_stock": "last",
+                }
+            )
+        )
+
+    out = out[REQUIRED_COLUMNS].sort_values(["store_id", "product_id", "date"]).reset_index(drop=True)
+    return True, out, [], mapping_used
+
+
 def validate_sales_dataframe(df: pd.DataFrame) -> tuple[bool, list[str]]:
     """Validate uploaded or generated sales DataFrame against required schema."""
-    errors: list[str] = []
-    missing = [col for col in REQUIRED_COLUMNS if col not in df.columns]
-    if missing:
-        errors.append(f"Missing required columns: {', '.join(missing)}")
-        return False, errors
-
-    if df.empty:
-        errors.append("Dataset is empty.")
-        return False, errors
-
-    parsed_dates = pd.to_datetime(df["date"], errors="coerce")
-    if parsed_dates.isna().any():
-        bad_count = int(parsed_dates.isna().sum())
-        errors.append(f"Column 'date' contains {bad_count} unparseable date value(s).")
-
-    numeric_cols = ["price", "promotion", "is_holiday", "temperature", "units_sold", "current_stock"]
-    for col in numeric_cols:
-        coerced = pd.to_numeric(df[col], errors="coerce")
-        if coerced.isna().any():
-            errors.append(f"Column '{col}' contains non-numeric or missing values.")
-
-    if (pd.to_numeric(df["units_sold"], errors="coerce") < 0).any():
-        errors.append("Column 'units_sold' cannot contain negative values.")
-
-    return len(errors) == 0, errors
+    ok, _, errors, _ = normalize_and_validate_sales_dataframe(df)
+    return ok, errors
 
 
 def clean_sales_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize types and sort chronologically by store, product, and date."""
+    ok, normalized, _, _ = normalize_and_validate_sales_dataframe(df)
+    if ok:
+        return normalized
     cleaned = df.copy()
     cleaned["date"] = pd.to_datetime(cleaned["date"])
-    cleaned["store_id"] = cleaned["store_id"].astype(str)
-    cleaned["product_id"] = cleaned["product_id"].astype(str)
-    cleaned["category"] = cleaned["category"].astype(str)
-    for col in ["price", "temperature"]:
-        cleaned[col] = pd.to_numeric(cleaned[col], errors="coerce").astype(float)
-    for col in ["promotion", "is_holiday", "units_sold", "current_stock"]:
-        cleaned[col] = pd.to_numeric(cleaned[col], errors="coerce").fillna(0).astype(int)
-
     cleaned = cleaned.sort_values(["store_id", "product_id", "date"]).reset_index(drop=True)
     return cleaned
 
