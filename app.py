@@ -90,15 +90,19 @@ def main() -> None:
     with st.sidebar:
         st.header("Data & Model Controls")
         uploaded_file = st.file_uploader(
-            "Upload Custom Sales CSV (Optional)",
-            type=["csv"],
-            help="Supports most retail CSVs (auto-maps Date, Store, Product/SKU, Sales/Units, Stock/Inventory, Price, Promo, Holiday, Weather).",
+            "Upload Custom Sales Data (CSV / Excel)",
+            type=["csv", "xlsx", "xls"],
+            help="Supports CSV and Excel (.xlsx/.xls) retail datasets. Auto-maps Date, Store, Product/SKU, Sales/Units, Stock/Inventory, Price, Promo, Holiday, and Weather.",
         )
 
         data_source_key = "synthetic_default"
         if uploaded_file is not None:
             try:
-                raw_upload = pd.read_csv(uploaded_file)
+                file_name_lower = uploaded_file.name.lower()
+                if file_name_lower.endswith((".xlsx", ".xls")):
+                    raw_upload = pd.read_excel(uploaded_file)
+                else:
+                    raw_upload = pd.read_csv(uploaded_file)
                 is_valid, normalized_df, errs, mapping_used = normalize_and_validate_sales_dataframe(raw_upload)
 
                 if not is_valid and len(raw_upload.columns) >= 2:
