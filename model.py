@@ -56,6 +56,10 @@ def train_quantile_models(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     featured, category_levels = build_features(df, drop_na_lags=True)
+    if len(featured) < 30:
+        featured, category_levels = build_features(df, drop_na_lags=False)
+        for lag_col in ("lag_7", "lag_14", "lag_28"):
+            featured[lag_col] = featured[lag_col].fillna(featured["rolling_mean_7"]).fillna(0.0)
     max_date = featured["date"].max()
     cutoff_date = max_date - pd.Timedelta(days=test_days - 1)
 

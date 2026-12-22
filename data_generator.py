@@ -40,6 +40,8 @@ COLUMN_ALIASES: dict[str, list[str]] = {
     "units_sold": [
         "units_sold", "sales", "units", "qty", "quantity", "demand",
         "sold", "volume", "y", "weekly_sales", "daily_sales", "quantity_sold",
+        "total_sales", "item_outlet_sales", "sales_units", "order_quantity",
+        "units_ordered", "revenue",
     ],
     "current_stock": [
         "current_stock", "inventory_level", "inventory", "stock",
@@ -163,31 +165,21 @@ def normalize_and_validate_sales_dataframe(
                 mapping_used[orig_col] = target
                 break
 
-    errors: list[str] = []
-    for mandatory in ("date", "units_sold"):
-        if mandatory not in out.columns:
-            errors.append(
-                f"Could not find a '{mandatory}' column. "
+    if "units_sold" not in out.columns:
+        return (
+            False,
+            pd.DataFrame(),
+            [
+                "Could not find a 'units_sold' (or sales/quantity/demand) column. "
                 f"Detected columns: {', '.join(map(str, df.columns[:12]))}"
-            )
-
-    if errors:
-        return False, pd.DataFrame(), errors, mapping_used
-
-    parsed_dates = pd.to_datetime(out["date"], errors="coerce")
-    valid_date_mask = parsed_dates.notna()
-    if not valid_date_mask.any():
-        return False, pd.DataFrame(), ["Column 'date' contains no parseable dates."], mapping_used
-    out["date"] = parsed_dates
+            ],
+            mapping_used,
+        )
 
     out["units_sold"] = pd.to_numeric(out["units_sold"], errors="coerce")
     valid_sales_mask = out["units_sold"].notna() & (out["units_sold"] >= 0)
-    out = out[valid_date_mask & valid_sales_mask].copy()
-    if out.empty:
-        return False, pd.DataFrame(), ["No valid rows with non-negative 'units_sold' and valid dates."], mapping_used
-    out["units_sold"] = np.round(out["units_sold"]).astype(int)
 
-    # Fill missing optional identifiers
+    # Fill missing optional identifiers before date synthesis so dates can be grouped per pair
     if "store_id" not in out.columns:
         out["store_id"] = "STORE_01"
     else:
@@ -197,6 +189,26 @@ def normalize_and_validate_sales_dataframe(
         out["product_id"] = "SKU_001"
     else:
         out["product_id"] = out["product_id"].fillna("SKU_001").astype(str).str.strip()
+
+    if "date" not in out.columns:
+        # Synthesize a chronological daily sequence per (store_id, product_id) for snapshot datasets
+        end_dt = pd.Timestamp.today().normalize() - pd.Timedelta(days=1)
+        group_sizes = out.groupby(["store_id", "product_id"]).cumcount()
+        group_totals = out.groupby(["store_id", "product_id"])["store_id"].transform("count")
+        out["date"] = end_dt - pd.to_timedelta(group_totals - 1 - group_sizes, unit="D")
+        mapping_used["<row order>"] = "date (synthesized daily sequence)"
+        valid_date_mask = pd.Series(True, index=out.index)
+    else:
+        parsed_dates = pd.to_datetime(out["date"], errors="coerce")
+        valid_date_mask = parsed_dates.notna()
+        if not valid_date_mask.any():
+            return False, pd.DataFrame(), ["Column 'date' contains no parseable dates."], mapping_used
+        out["date"] = parsed_dates
+
+    out = out[valid_date_mask & valid_sales_mask].copy()
+    if out.empty:
+        return False, pd.DataFrame(), ["No valid rows with non-negative 'units_sold' and valid dates."], mapping_used
+    out["units_sold"] = np.round(out["units_sold"]).astype(int)
 
     if "category" not in out.columns:
         out["category"] = "General"

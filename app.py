@@ -105,12 +105,11 @@ def main() -> None:
                     raw_upload = pd.read_csv(uploaded_file)
                 is_valid, normalized_df, errs, mapping_used = normalize_and_validate_sales_dataframe(raw_upload)
 
-                if not is_valid and len(raw_upload.columns) >= 2:
-                    st.warning("Could not auto-detect `date` or `units_sold`. Map them below:")
+                if not is_valid and len(raw_upload.columns) >= 1:
+                    st.warning("Could not auto-detect a sales/units column. Select it below:")
                     cols_list = list(raw_upload.columns)
-                    date_col = st.selectbox("Date Column", cols_list, index=0)
-                    sales_col = st.selectbox("Units Sold / Sales Column", cols_list, index=min(1, len(cols_list) - 1))
-                    remapped = raw_upload.rename(columns={date_col: "date", sales_col: "units_sold"})
+                    sales_col = st.selectbox("Units Sold / Sales Column", cols_list, index=0)
+                    remapped = raw_upload.rename(columns={sales_col: "units_sold"})
                     is_valid, normalized_df, errs, mapping_used = normalize_and_validate_sales_dataframe(remapped)
 
                 if is_valid:
